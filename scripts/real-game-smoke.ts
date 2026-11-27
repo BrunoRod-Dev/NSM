@@ -39,8 +39,8 @@ try {
   }
   for (const page of [a, b]) {
     await page.goto(origin);
-    await page.getByRole('button', { name: 'Juegos', exact: true }).click();
-    await page.getByRole('button', { name: 'Volver a la partida de Anfitrión prueba real', exact: true }).click();
+    await page.locator('.desktop-icons').getByRole('button', { name: 'Juegos', exact: true }).click();
+    await page.getByRole('button', { name: 'Volver a la sala de Anfitrión prueba real', exact: true }).click();
   }
   const hostFrame = a.frameLocator('iframe[title="Partida de Crash Bash"]');
   const guestFrame = b.frameLocator('iframe[title="Partida de Crash Bash"]');

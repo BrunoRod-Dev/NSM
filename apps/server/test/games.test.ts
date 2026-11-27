@@ -47,7 +47,7 @@ test('juegos: cuatro plazas exclusivas, reservas y aceptación simultánea sin d
   for (const guest of guests) await friend(host, guest);
   const rooms = await Promise.all(guests.slice(0, 3).map(guest => server.games.invite(host.user, guest.user.id)));
   assert.equal(new Set(rooms.map(r => r.room.id)).size, 1);
-  await assert.rejects(server.games.invite(host.user, guests[3].user.id), /cuatro plazas/);
+  await assert.rejects(server.games.invite(host.user, guests[3].user.id), /todas sus plazas/);
   const first = (await server.games.state(guests[0].user)).incoming[0];
   const race = await Promise.allSettled(Array.from({ length: 3 }, () => server.games.respond(guests[0].user, first.id, true)));
   assert.equal(race.filter(r => r.status === 'fulfilled').length, 1);
