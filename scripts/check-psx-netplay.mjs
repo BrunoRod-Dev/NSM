@@ -42,6 +42,97 @@ getState(){const [size,ptr,ok]=save().split('|');if(ok!=='1')throw Error(size);c
 loadState(b){m.FS.writeFile('/sync.state',b);return m.cwrap('load_state','number',['string','number'])('/sync.state',0)}};
 window.manager=manager;session.start({gameManager:manager},'diagnostic-v1');window.loaded=true;
 </script>`;
+// Directed regression for pipelined netplay: with ~140ms RTT the input delay is
+// k=3, so a boundary digest races the next batches. Verifies the tap survives and
+// an injected checksum divergence still triggers the resync path.
+async function netplayPipelineCheck() {
+ const { createNetplay } = await import(new URL('../apps/web/public/crash/netplay-session.js', import.meta.url).href);
+ const bigZero = new Uint8Array(32 * 1024 * 1024);
+ const bigOne = new Uint8Array(32 * 1024 * 1024); bigOne[0] = 1;
+ const makeManager = () => {
+  const applied = [0, 0, 0, 0];
+  return {
+   frameNum: 0, applied, timeline: [],
+   getFrameNum() { return this.frameNum; },
+   toggleMainLoop() {},
+   simulateInput(seat, button, value) { if (value) applied[seat] |= 1 << button; else applied[seat] &= ~(1 << button); },
+   getState() { return new Uint8Array([0]); },
+   loadState() {},
+  };
+ };
+ const makePair = (delay, helloDelay) => {
+  const schedule = (target, data, fromGuest) => {
+   const text = typeof data === 'string' ? data : null;
+   const copy = text !== null ? text : data instanceof ArrayBuffer ? data.slice(0) : data.buffer.slice(data.byteOffset, data.byteOffset + data.byteLength);
+   let extra = 0;
+   if (text !== null && fromGuest) { try { if (JSON.parse(text).type === 'hello') extra = helloDelay; } catch {} }
+   setTimeout(() => { if (target.readyState === 'open' && target.onmessage) target.onmessage({ data: copy }); }, delay + extra);
+  };
+  const host = { readyState: 'open', bufferedAmount: 0, binaryType: 'arraybuffer', send(data) { schedule(guest, data, false); }, close() { host.readyState = 'closed'; } };
+  const guest = { readyState: 'open', bufferedAmount: 0, binaryType: 'arraybuffer', send(data) { schedule(host, data, true); }, close() { guest.readyState = 'closed'; } };
+  return { host, guest };
+ };
+ const step = (net, manager) => {
+  if (!net.gate.before()) return false;
+  manager.timeline.push({ frame: manager.frameNum, seat1: manager.applied[1] });
+  manager.frameNum++;
+  net.gate.after();
+  return true;
+ };
+ async function run(diverged, injectTap) {
+  const hostManager = makeManager(), guestManager = makeManager();
+  let guestMask = 0;
+  const messages = [];
+  const hostNet = createNetplay({ host: true, readMask: () => 0, status: state => messages.push('H:' + state), memory: () => bigZero });
+  const guestNet = createNetplay({ host: false, readMask: () => guestMask, status: state => messages.push('G:' + state), memory: () => diverged ? bigOne : bigZero });
+  try {
+   hostNet.start({ gameManager: hostManager }, 'pipeline-v1');
+   guestNet.start({ gameManager: guestManager }, 'pipeline-v1');
+   step(hostNet, hostManager); step(guestNet, guestManager);
+   const link = makePair(70, 2200);
+   hostNet.attach(1, link.host);
+   guestNet.attach(0, link.guest);
+   const deadline = Date.now() + 25000;
+   let raced = false, sawMismatch = false, sawFatal = false;
+   while (Date.now() < deadline) {
+    if (injectTap) guestMask = (guestNet.gate.active?.batch === 119 && guestNet.gate.current === 1) ? 1 : 0;
+    step(hostNet, hostManager);
+    // Do not finish the boundary batch until the next run arrived, so completing it
+    // during the digest is reproducible.
+    const holdBoundary = guestNet.gate.active?.batch === 119 && guestNet.gate.current === 3 && guestNet.gate.queue.length < 1;
+    if (!holdBoundary) step(guestNet, guestManager);
+    if (!raced && guestNet.gate.frame >= 480) {
+     raced = true;
+     for (let i = 0; i < 8; i++) step(guestNet, guestManager);
+    }
+    await new Promise(resolve => setTimeout(resolve, 0));
+    if (messages.some(message => message.includes('Volvé'))) { sawFatal = true; break; }
+    if (messages.some(message => message.includes('Ajustando'))) { sawMismatch = true; break; }
+    if (!diverged && hostNet.gate.frame >= 124 * 4) break;
+   }
+   return { summary: hostNet.summary(), messages, hostManager, guestManager, sawMismatch, sawFatal };
+  } finally {
+   hostNet.dispose(); guestNet.dispose();
+  }
+ }
+ const tapRun = await run(false, true);
+ if (tapRun.sawFatal) throw Error('pipeline tap check failed: ' + JSON.stringify(tapRun.messages.filter(message => message.includes('Volvé'))));
+ if (!/k: 3/.test(tapRun.summary)) throw Error('pipeline tap check did not reach k=3: ' + tapRun.summary);
+ if (!/Resincronizaciones por diferencia: 0/.test(tapRun.summary)) throw Error('pipeline tap check resynced unexpectedly: ' + tapRun.summary);
+ const tapped = tapRun.hostManager.timeline.filter(entry => entry.seat1 & 1).map(entry => entry.frame);
+ const spans = [];
+ for (const frame of tapped) {
+  const last = spans[spans.length - 1];
+  if (last && frame === last[1] + 1) last[1] = frame; else spans.push([frame, frame]);
+ }
+ if (spans.length !== 1 || spans[0][1] - spans[0][0] + 1 !== 1) throw Error('pipeline tap check lost the tap: ' + JSON.stringify(spans));
+ console.log('PASS: pipelined k=3 tap survives the boundary digest race ' + JSON.stringify(spans[0]));
+ const mismatchRun = await run(true, false);
+ if (mismatchRun.sawFatal) throw Error('pipeline checksum check stopped fatally: ' + JSON.stringify(mismatchRun.messages.filter(message => message.includes('Volvé'))));
+ if (!mismatchRun.sawMismatch) throw Error('pipeline checksum check never flagged divergence: ' + mismatchRun.summary);
+ if (!/Resincronizaciones por diferencia: 1/.test(mismatchRun.summary)) throw Error('pipeline checksum check did not resync exactly once: ' + mismatchRun.summary);
+ console.log('PASS: pipelined k=3 checksum divergence triggers resync');
+}
 const server=http.createServer(async(req,res)=>{
  try {if(req.url.split('?')[0]!=='/'&&!permitted.has(req.url.split('?')[0]))throw Error();let p=path.resolve(root,'.'+req.url.split('?')[0]);if(p!==root&&!p.startsWith(root+path.sep))throw Error();
  const data=req.url.split('?')[0]==='/'?Buffer.from(html):await fs.readFile(p);
@@ -51,6 +142,7 @@ const server=http.createServer(async(req,res)=>{
 await new Promise(r=>server.listen(4391,'127.0.0.1',r));
 const browser=await chromium.launch({channel:'chrome',headless:true});
 try{
+ await netplayPipelineCheck();
  const pages=[];
  async function open(host=false) {
    const page=await browser.newPage();

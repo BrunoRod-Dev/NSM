@@ -62,7 +62,8 @@ export function createNetplay({ host, readMask, status, memory = gameMemory }) {
   let manager, version, booted = false, stopped = false, syncing = false;
   let epoch = 0, batch = 0, restart = true, guestReady = false, incoming;
   let delay = 2, sentThrough = -1, nextRun = 0, lastWait = 0, waitSince = 0;
-  let localChecksum, localChecksumBatch, checking = false, membership = 0;
+  let checking = false, membership = 0;
+  let doneChain = Promise.resolve();
   let resyncs = 0, completedFrames = 0, measuredFps = 0;
   let sampleAt = performance.now(), sampledFrames = 0;
   let lastResyncAt = 0, lastPing = 0, localPaused = false;
@@ -73,6 +74,9 @@ export function createNetplay({ host, readMask, status, memory = gameMemory }) {
   const carryMask = [0, 0, 0, 0];
   const localChanges = new Map();
   const prepared = new Map();
+  // Host checkpoints keyed by the batch number they certify, so a late `done`
+  // can still be compared after the pipeline moved past the boundary.
+  const localCheckpoints = new Map();
 
   const allReady = () => {
     for (const peer of peers.values()) {
@@ -191,6 +195,20 @@ export function createNetplay({ host, readMask, status, memory = gameMemory }) {
     return changes;
   }
 
+  // Merge a `done` message's per-frame inputs; validation always runs, but a
+  // reordered duplicate only applies if its target run has not been built yet.
+  function mergeChanges(seat, peer, msg, apply = true) {
+    for (const change of msg.changes) {
+      if (!change || !validBatch(change.batch) || !Number.isSafeInteger(change.frame) || change.frame < 0 || change.frame >= FRAMES || !validMask(change.mask)) {
+        violation(peer, 'La secuencia de cuadros de la partida no coincide.');
+        return false;
+      }
+      if (change.batch !== msg.batch + delay) continue;
+      if (apply) inputFrames[seat].set(change.batch * FRAMES + change.frame, change.mask);
+    }
+    return true;
+  }
+
   async function completed(finished) {
     if (stopped) return;
     if (!booted) {
@@ -206,33 +224,59 @@ export function createNetplay({ host, readMask, status, memory = gameMemory }) {
     }
     batch = finished + 1;
     const completedEpoch = epoch;
-    let checksum;
-    if (batch % 120 === 0) {
-      checking = true;
-      try { checksum = await digest(memory(manager.getState())); }
-      finally { checking = false; }
-    } else checksum = undefined;
-    if (stopped || epoch !== completedEpoch) return;
-    if (host) {
-      localChecksum = checksum;
-      localChecksumBatch = batch;
-      if (checksum) checkConsistency();
-      advance();
-    } else {
-      const peer = peers.get(0);
-      if (peer) deliver(peer, { type: 'done', epoch, batch: finished, changes: takeLocalChanges(finished + delay), checksum });
+    // Extract this batch's inputs synchronously: later completions prune older
+    // entries, and the boundary digest can let them complete first.
+    const guestChanges = host ? null : takeLocalChanges(finished + delay);
+    // Reserve the guest's wire order before any await: a slow boundary digest
+    // must not let a later `done` overtake an earlier one.
+    let resolveDone = null, settled = false;
+    if (!host) {
+      const pending = new Promise(resolve => { resolveDone = resolve; });
+      doneChain = doneChain
+        .then(() => pending)
+        .then(payload => {
+          if (!payload || stopped || payload.epoch !== epoch) return;
+          const peer = peers.get(0);
+          if (peer) deliver(peer, payload);
+        })
+        .catch(error => fail(error.message));
+    }
+    const settleDone = payload => { if (!settled) { settled = true; resolveDone?.(payload); } };
+    try {
+      let checksum;
+      if (batch % 120 === 0) {
+        checking = true;
+        try { checksum = await digest(memory(manager.getState())); }
+        finally { checking = false; }
+      } else checksum = undefined;
+      if (stopped || epoch !== completedEpoch) return;
+      if (host) {
+        if (checksum) localCheckpoints.set(batch, checksum);
+        checkConsistency();
+        advance();
+      } else {
+        const peer = peers.get(0);
+        settleDone(peer ? { type: 'done', epoch: completedEpoch, batch: finished, changes: guestChanges, checksum } : null);
+      }
+    } finally {
+      settleDone(null);
     }
   }
 
   function checkConsistency() {
-    if (!host || !localChecksum || !localChecksumBatch) return;
+    if (!host || !localCheckpoints.size) return;
+    // Compare each own boundary against whatever the peers already reported,
+    // regardless of whether their `done` arrived before or after our digest.
     for (const peer of peers.values()) {
-      if (peer.ack < localChecksumBatch - 1) continue;
-      const value = peer.checksums.get(localChecksumBatch);
-      if (value && value !== localChecksum) { mismatch(); return; }
+      for (const [checkpoint, local] of localCheckpoints) {
+        const remote = peer.checksums.get(checkpoint);
+        if (remote && remote !== local) { mismatch(); return; }
+      }
     }
-    for (const peer of peers.values()) {
-      for (const key of peer.checksums.keys()) if (key < localChecksumBatch - 240) peer.checksums.delete(key);
+    const floor = batch - 240;
+    if (floor > 0) {
+      for (const peer of peers.values()) for (const key of peer.checksums.keys()) if (key < floor) peer.checksums.delete(key);
+      for (const key of localCheckpoints.keys()) if (key < floor) localCheckpoints.delete(key);
     }
   }
 
@@ -293,7 +337,7 @@ export function createNetplay({ host, readMask, status, memory = gameMemory }) {
     const generation = membership;
     try {
       epoch++; batch = 0; nextRun = 0;
-      localChecksum = undefined; localChecksumBatch = 0; waitSince = 0; checking = false;
+      localCheckpoints.clear(); waitSince = 0; checking = false;
       delay = computeDelay();
       resetInputs();
       gate.reset();
@@ -425,17 +469,19 @@ export function createNetplay({ host, readMask, status, memory = gameMemory }) {
     if (host && msg.type === 'done' && msg.epoch === epoch) {
       if (peer.paused) return;
       if (!validBatch(msg.batch) || !Array.isArray(msg.changes) || msg.changes.length > MAX_CHANGES) { violation(peer, 'La secuencia de cuadros de la partida no coincide.'); return; }
-      if (msg.batch <= peer.ack) return;
       if (msg.batch > sentThrough) { violation(peer, 'La secuencia de cuadros de la partida no coincide.'); return; }
-      for (const change of msg.changes) {
-        if (!change || !validBatch(change.batch) || !Number.isSafeInteger(change.frame) || change.frame < 0 || change.frame >= FRAMES || !validMask(change.mask)) { violation(peer, 'La secuencia de cuadros de la partida no coincide.'); return; }
-        if (change.batch !== msg.batch + delay) continue;
-        inputFrames[seat].set(change.batch * FRAMES + change.frame, change.mask);
+      if (typeof msg.checksum === 'string') peer.checksums.set(msg.batch + 1, msg.checksum);
+      if (msg.batch <= peer.ack) {
+        // Reordered duplicate: keep its checkpoint and salvage inputs only when
+        // their run has not been sent yet.
+        if (!mergeChanges(seat, peer, msg, msg.batch + delay > sentThrough)) return;
+        checkConsistency();
+        return;
       }
+      if (!mergeChanges(seat, peer, msg)) return;
       peer.ack = msg.batch;
       peer.violations = 0;
-      if (typeof msg.checksum === 'string') peer.checksums.set(msg.batch + 1, msg.checksum);
-      if (localChecksum) checkConsistency();
+      checkConsistency();
       advance();
       return;
     }
