@@ -67,8 +67,41 @@ services:
       - --realm=${NSM_DOMAIN:?Set NSM_DOMAIN}
       - --fingerprint
       - --no-tls
-      - --no-dtls
-      - --no-cli
+      # DTLS and the admin CLI are off by default on 4.19.x: do not add
+      # --no-dtls or --no-cli, coturn treats them as unknown and exits.
+      # Relay destinations: the 12 h HMAC credentials go to any authenticated
+      # room member, so deny everything that is not a public peer (SSRF/scan
+      # of loopback, RFC1918 incl. the Docker bridges, link-local metadata,
+      # multicast). turnserver takes IP-IP ranges, never CIDR, one per entry.
+      - --denied-peer-ip=0.0.0.0-0.255.255.255
+      - --denied-peer-ip=127.0.0.0-127.255.255.255
+      - --denied-peer-ip=169.254.0.0-169.254.255.255
+      - --denied-peer-ip=10.0.0.0-10.255.255.255
+      - --denied-peer-ip=172.16.0.0-172.31.255.255
+      - --denied-peer-ip=192.168.0.0-192.168.255.255
+      - --denied-peer-ip=224.0.0.0-239.255.255.255
+      - --denied-peer-ip=45.155.125.130-45.155.125.130
+      # IPv6 counterparts (:: and ::1 reach loopback on Linux; the IPv4-mapped
+      # range blocks ::ffff:x.x.x.x encodings that skip the IPv4 ranges above).
+      # 100.64.0.0/10 (CGNAT) is left open on purpose: it is the WAN range of
+      # real peers behind CGNAT, the very case TURN exists for, and no service
+      # on this VPS lives there.
+      - '--denied-peer-ip=::'
+      - --denied-peer-ip=::1
+      - --denied-peer-ip=fe80::-febf:ffff:ffff:ffff:ffff:ffff:ffff:ffff
+      - --denied-peer-ip=fc00::-fdff:ffff:ffff:ffff:ffff:ffff:ffff:ffff
+      - --denied-peer-ip=ff00::-ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff
+      - --denied-peer-ip=::ffff:0:0-::ffff:ffff:ffff
+      # Usage quotas for a friends-scale beta: 10 allocations per credential
+      # (one browser opens 2-4), 200 global (~12 four-player rooms) so one
+      # client cannot exhaust the server, 2 MB/s per session and direction
+      # (Crash Bash relays ~0.6 MB/s of video per guest, input included).
+      - --user-quota=10
+      - --total-quota=200
+      - --max-bps=2000000
+      # Nonce lifetime in seconds (the default, stated explicitly) so the
+      # long-lived HMAC credentials cannot be replayed forever.
+      - --stale-nonce=600
   postgres:
     image: postgres:17.7-alpine
     restart: unless-stopped
