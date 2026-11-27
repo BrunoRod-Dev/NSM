@@ -17,12 +17,19 @@ export function installFrameGate(emulator, gate) {
   };
 }
 
+// A batch is a run of frames whose per-seat masks are fixed before it starts.
+// Batches can be queued so a peer keeps running while the next one is in flight.
+const MAX_QUEUE = 16;
+
 export class FrameGate {
   constructor(onBatch, onError) {
     this.onBatch = onBatch;
     this.onError = onError;
+    this.queue = [];
+    this.active = null;
     this.remaining = 0;
     this.frame = 0;
+    this.current = 0;
   }
   bind(manager) {
     this.manager = manager;
@@ -30,29 +37,57 @@ export class FrameGate {
       new InputState((button, value) => manager.simulateInput(seat, button, value)));
     manager.toggleMainLoop(1);
   }
+  applyFrame() {
+    const { inputs, frames } = this.active;
+    const index = Math.min(this.current, frames - 1);
+    for (let seat = 0; seat < 4; seat++) this.pads[seat].update(inputs[seat][index]);
+    // Sample the live local mask at the exact frame it will be replayed on.
+    this.onFrame?.(this.active.batch, index);
+  }
   before() {
-    if (!this.manager || !this.remaining) return false;
+    if (!this.manager || !this.active || !this.remaining) return false;
+    this.applyFrame();
     this.beforeFrame = this.manager.getFrameNum();
     return true;
   }
   after() {
-    if (!this.manager || !this.remaining) return;
+    if (!this.manager || !this.active || !this.remaining) return;
     const elapsed = this.manager.getFrameNum() - this.beforeFrame;
     if (!Number.isSafeInteger(elapsed) || elapsed < 0 || elapsed > this.remaining) {
-      this.remaining = 0;
+      this.active = null; this.remaining = 0;
       this.onError('El emulador avanzó fuera del cuadro acordado.');
       return;
     }
     this.remaining -= elapsed;
     this.frame += elapsed;
-    if (!this.remaining) this.onBatch();
+    this.current += elapsed;
+    if (!this.remaining || this.current >= this.active.frames) {
+      const finished = this.active.batch;
+      this.active = null; this.remaining = 0;
+      // Start the next queued batch before reporting completion so the emulator
+      // never idles on a network round trip.
+      this.startNext();
+      this.onBatch(finished);
+    }
   }
-  run(masks, frames = 4) {
-    if (this.remaining) throw new Error('El lote anterior todavía está ejecutándose.');
-    masks.forEach((mask, seat) => this.pads[seat].update(mask));
-    this.remaining = frames;
+  run(inputs, frames = 4, batch = -1) {
+    if (this.queue.length + (this.active ? 1 : 0) >= MAX_QUEUE)
+      throw new Error('La cola de lotes de la partida está completa.');
+    this.queue.push({ inputs, frames, batch });
+    this.startNext();
   }
-  stop() { this.remaining = 0; }
+  startNext() {
+    if (this.active || !this.queue.length) return;
+    this.active = this.queue.shift();
+    this.current = 0;
+    this.remaining = this.active.frames;
+  }
+  stop() {
+    this.active = null;
+    this.remaining = 0;
+    this.queue.length = 0;
+    this.current = 0;
+  }
   reset() {
     this.stop();
     this.frame = 0;

@@ -4,18 +4,63 @@ import { FrameGate } from './frame-gate.js';
 const digest = async data => [...new Uint8Array(await crypto.subtle.digest('SHA-256', data))]
   .map(value => value.toString(16).padStart(2, '0')).join('');
 const validMask = value => Number.isInteger(value) && value >= 0 && value <= 65535;
+const validBatch = value => Number.isSafeInteger(value) && value >= 0;
+
+const FRAMES = 4;
+const MAX_STATE = 32 * 1024 * 1024;
+const MAX_CHANGES = 8;
+const STALL_TIMEOUT = 30000;
+const TRANSFER_TIMEOUT = 45000;
+const RESYNC_FLAP_WINDOW = 30000;
+const RTT_STEP = 66.7;
+const MAX_VIOLATIONS = 5;
+const clampDelay = value => Math.max(1, Math.min(4, value));
+
+async function packState(bytes) {
+  if (typeof CompressionStream === 'function') {
+    try {
+      const stream = new Blob([bytes]).stream().pipeThrough(new CompressionStream('deflate-raw'));
+      const payload = new Uint8Array(await new Response(stream).arrayBuffer());
+      if (payload.length && payload.length < bytes.length) return { payload, compressed: true };
+    } catch { /* Fall back to an uncompressed transfer. */ }
+  }
+  return { payload: bytes, compressed: false };
+}
+
+async function unpackState(bytes, compressed, rawSize) {
+  if (!compressed) return bytes;
+  const stream = new Blob([bytes]).stream().pipeThrough(new DecompressionStream('deflate-raw'));
+  const raw = new Uint8Array(await new Response(stream).arrayBuffer());
+  if (raw.length !== rawSize) throw Error('El estado de partida llegó incompleto.');
+  return raw;
+}
 
 export function createNetplay({ host, readMask, status, memory = gameMemory }) {
   const peers = new Map();
   let manager, version, booted = false, stopped = false, syncing = false;
   let epoch = 0, batch = 0, restart = true, guestReady = false, incoming;
-  let localChecksum, checking = false, membership = 0;
+  let delay = 2, sentThrough = -1, nextRun = 0, lastWait = 0, waitSince = 0;
+  let localChecksum, localChecksumBatch, checking = false, membership = 0;
   let resyncs = 0, completedFrames = 0, measuredFps = 0;
   let sampleAt = performance.now(), sampledFrames = 0;
-  let waitSince = 0, lastWait = 0, lastResyncAt = 0;
-  const send = (peer, value) => {
-    if (peer.channel.readyState !== 'open') throw Error('Se perdió la conexión con un jugador.');
-    peer.channel.send(JSON.stringify(value));
+  let lastResyncAt = 0, lastPing = 0, localPaused = false;
+  let lastSampledMask = 0, lastEntries = 0, peakEntries = 0;
+  // Per-seat frame-indexed mask changes. Host seat 0 records locally; peer seats
+  // arrive in `done` messages. Guest keeps its own changes in `localChanges`.
+  const inputFrames = [new Map(), new Map(), new Map(), new Map()];
+  const carryMask = [0, 0, 0, 0];
+  const localChanges = new Map();
+  const prepared = new Map();
+
+  const allReady = () => {
+    for (const peer of peers.values()) {
+      if (!peer.hello || peer.paused || peer.channel.readyState !== 'open') return false;
+    }
+    return true;
+  };
+  const anyPaused = () => {
+    for (const peer of peers.values()) if (peer.paused) return true;
+    return false;
   };
   const fail = reason => {
     if (stopped) return;
@@ -24,73 +69,211 @@ export function createNetplay({ host, readMask, status, memory = gameMemory }) {
     incoming = undefined;
     status(reason + ' Volvé a abrir la sala para reconectar.');
     for (const peer of peers.values()) {
-      try { send(peer, { type: 'failed', reason }); } catch {}
+      try { if (peer.channel.readyState === 'open') peer.channel.send(JSON.stringify({ type: 'failed', reason })); } catch {}
     }
   };
-  const gate = new FrameGate(() => { void completed().catch(error => fail(error.message)); }, fail);
+  const deliver = (peer, value) => {
+    if (peer.channel.readyState !== 'open') return false;
+    try { peer.channel.send(JSON.stringify(value)); return true; } catch { return false; }
+  };
+  const deliverAll = value => {
+    const text = JSON.stringify(value);
+    for (const peer of peers.values()) if (peer.channel.readyState !== 'open') return false;
+    for (const peer of peers.values()) {
+      try { peer.channel.send(text); } catch { return false; }
+    }
+    return true;
+  };
+  const broadcast = value => {
+    for (const peer of peers.values()) deliver(peer, value);
+  };
+  const violation = (peer, reason) => {
+    peer.violations = (peer.violations ?? 0) + 1;
+    if (peer.violations >= MAX_VIOLATIONS) fail(reason);
+  };
+  const gate = new FrameGate(finished => { void completed(finished).catch(error => fail(error.message)); }, fail);
+  gate.onFrame = (activeBatch, frameIndex) => recordFrame(activeBatch, frameIndex);
 
-  async function completed() {
+  function recordFrame(activeBatch, frameIndex) {
+    if (!booted || activeBatch < 0) return;
+    const mask = readMask();
+    if (mask === lastSampledMask) return;
+    lastSampledMask = mask;
+    const target = activeBatch + delay;
+    const key = target * FRAMES + frameIndex;
+    if (host) inputFrames[0].set(key, mask);
+    else localChanges.set(key, mask);
+  }
+
+  function resetInputs() {
+    for (const map of inputFrames) map.clear();
+    localChanges.clear();
+    prepared.clear();
+    carryMask.fill(0);
+    lastSampledMask = 0;
+    lastEntries = 0;
+    peakEntries = 0;
+    sentThrough = -1;
+    nextRun = 0;
+  }
+
+  // Build the per-frame, per-seat masks for a batch and its transition count.
+  function buildRun(target) {
+    const inputs = [];
+    let entries = 0;
+    for (let seat = 0; seat < 4; seat++) {
+      let previous = carryMask[seat];
+      const frames = new Array(FRAMES);
+      const map = inputFrames[seat];
+      for (let index = 0; index < FRAMES; index++) {
+        const key = target * FRAMES + index;
+        let mask = previous;
+        if (map.has(key)) { mask = map.get(key); map.delete(key); }
+        if (mask !== previous) entries++;
+        frames[index] = mask;
+        previous = mask;
+      }
+      carryMask[seat] = previous;
+      inputs.push(frames);
+    }
+    return { inputs, entries };
+  }
+
+  // Measure the per-frame input transitions of a batch received by the guest.
+  function measureRun(inputs) {
+    let entries = 0;
+    for (let seat = 0; seat < 4; seat++) {
+      let previous = carryMask[seat];
+      for (let index = 0; index < inputs[seat].length; index++) {
+        const mask = inputs[seat][index];
+        if (mask !== previous) entries++;
+        previous = mask;
+      }
+      carryMask[seat] = previous;
+    }
+    return entries;
+  }
+
+  function takeLocalChanges(target) {
+    const base = target * FRAMES;
+    const changes = [];
+    for (let index = 0; index < FRAMES; index++) {
+      const key = base + index;
+      if (localChanges.has(key)) {
+        changes.push({ batch: target, frame: index, mask: localChanges.get(key) });
+        localChanges.delete(key);
+      }
+    }
+    // Drop anything older than the batch just sent; it can no longer be applied.
+    for (const key of localChanges.keys()) if (key < base) localChanges.delete(key);
+    return changes;
+  }
+
+  async function completed(finished) {
     if (stopped) return;
     if (!booted) {
       booted = true;
       status(host ? 'Juego preparado. Esperando jugadores…' : 'Juego preparado. Conectando con el anfitrión…');
       return;
     }
-    completedFrames += 4;
+    completedFrames += FRAMES;
     const now = performance.now();
     if (now - sampleAt >= 1000) {
       measuredFps = Math.round((completedFrames - sampledFrames) * 1000 / (now - sampleAt));
       sampledFrames = completedFrames; sampleAt = now;
     }
-    batch++;
+    batch = finished + 1;
     const completedEpoch = epoch;
+    let checksum;
     if (batch % 120 === 0) {
       checking = true;
-      try { localChecksum = await digest(memory(manager.getState())); }
+      try { checksum = await digest(memory(manager.getState())); }
       finally { checking = false; }
-    } else localChecksum = undefined;
+    } else checksum = undefined;
     if (stopped || epoch !== completedEpoch) return;
-    if (host) advance();
-    else {
+    if (host) {
+      localChecksum = checksum;
+      localChecksumBatch = batch;
+      if (checksum) checkConsistency();
+      advance();
+    } else {
       const peer = peers.get(0);
-      if (peer) send(peer, { type: 'done', epoch, batch, mask: readMask(), checksum: localChecksum });
+      if (peer) deliver(peer, { type: 'done', epoch, batch: finished, changes: takeLocalChanges(finished + delay), checksum });
     }
   }
+
+  function checkConsistency() {
+    if (!host || !localChecksum || !localChecksumBatch) return;
+    for (const peer of peers.values()) {
+      if (peer.ack < localChecksumBatch - 1) continue;
+      const value = peer.checksums.get(localChecksumBatch);
+      if (value && value !== localChecksum) { mismatch(); return; }
+    }
+    for (const peer of peers.values()) {
+      for (const key of peer.checksums.keys()) if (key < localChecksumBatch - 240) peer.checksums.delete(key);
+    }
+  }
+
+  function mismatch() {
+    const now = performance.now();
+    if (lastResyncAt && now - lastResyncAt < RESYNC_FLAP_WINDOW) {
+      fail('El núcleo no mantiene la sincronización. Se detuvo para evitar restauraciones continuas.');
+      return;
+    }
+    lastResyncAt = now;
+    resyncs++;
+    restart = true;
+    status('Ajustando la sincronización de los jugadores…');
+  }
+
   function advance() {
-    if (!host || stopped || !booted || syncing || checking || gate.remaining) return;
+    if (!host || stopped || !booted || syncing || checking) return;
+    if (gate.remaining) return;
+    if (localPaused) return;
+    if (!allReady()) return;
     if (restart) { void synchronize().catch(error => fail(error.message)); return; }
-    const masks = [readMask(), 0, 0, 0];
-    for (const [seat, peer] of peers) {
-      if (!peer.hello || peer.channel.readyState !== 'open' || peer.done !== batch) {
-        if (!waitSince) waitSince = performance.now();
+
+    let minAck = Infinity;
+    for (const peer of peers.values()) minAck = Math.min(minAck, peer.ack);
+    if (!peers.size) minAck = Math.max(sentThrough, batch - 1);
+    const upTo = Math.min(batch - 1 + delay, minAck + delay);
+    while (sentThrough < upTo) {
+      const next = sentThrough + 1;
+      const run = buildRun(next);
+      prepared.set(next, run);
+      if (!deliverAll({ type: 'run', epoch, batch: next, frames: FRAMES, inputs: run.inputs })) {
+        prepared.delete(next);
+        restart = true; gate.stop();
         return;
       }
-      if (localChecksum && peer.checksum !== localChecksum) {
-        const now = performance.now();
-        if (lastResyncAt && now - lastResyncAt < 30000) {
-          fail('El núcleo no mantiene la sincronización. Se detuvo para evitar restauraciones continuas.');
-          return;
-        }
-        lastResyncAt = now;
-        resyncs++;
-        restart = true;
-        status('Ajustando la sincronización de los jugadores…');
-        void synchronize().catch(error => fail(error.message));
-        return;
-      }
-      masks[seat] = peer.mask;
+      sentThrough = next;
     }
+    if (sentThrough < batch) {
+      if (!waitSince) waitSince = performance.now();
+      return;
+    }
+    const run = prepared.get(batch);
+    if (!run) {
+      if (!waitSince) waitSince = performance.now();
+      return;
+    }
+    prepared.delete(batch);
     if (waitSince) { lastWait = Math.round(performance.now() - waitSince); waitSince = 0; }
-    for (const peer of peers.values()) send(peer, { type: 'run', epoch, batch, masks });
-    gate.run(masks);
+    lastEntries = run.entries;
+    if (run.entries > peakEntries) peakEntries = run.entries;
+    gate.run(run.inputs, FRAMES, batch);
   }
+
   async function synchronize() {
-    if (syncing || gate.remaining || !booted || [...peers.values()].some(peer => !peer.hello || peer.channel.readyState !== 'open')) return;
+    if (syncing || gate.remaining || !booted || !allReady()) return;
     syncing = true;
     restart = false;
     const generation = membership;
     try {
-      epoch++; batch = 0; localChecksum = undefined; waitSince = 0;
+      epoch++; batch = 0; nextRun = 0;
+      localChecksum = undefined; localChecksumBatch = 0; waitSince = 0; checking = false;
+      delay = computeDelay();
+      resetInputs();
       gate.reset();
       const state = manager.getState();
       const save = manager.getSaveFile?.() ?? new Uint8Array();
@@ -100,41 +283,63 @@ export function createNetplay({ host, readMask, status, memory = gameMemory }) {
       gate.reset();
       const bytes = save.length ? new Uint8Array(state.length + save.length) : state;
       if (save.length) { bytes.set(state); bytes.set(save, state.length); }
-      if (!(bytes instanceof Uint8Array) || !bytes.length || bytes.length > 32 * 1024 * 1024) throw Error('No se pudo guardar el estado compartido.');
-      const hash = await digest(bytes);
-      const transferDeadline = performance.now() + 45000;
+      if (!(bytes instanceof Uint8Array) || !bytes.length || bytes.length > MAX_STATE) throw Error('No se pudo guardar el estado compartido.');
+      const packed = await packState(bytes);
+      const hash = await digest(packed.payload);
+      const transferDeadline = performance.now() + TRANSFER_TIMEOUT;
       if (generation !== membership || stopped) return;
       for (const [seat, peer] of peers) {
-        peer.done = -1;
-        send(peer, { type: 'snapshot', epoch, size: bytes.length, stateSize: state.length, hash, seat });
-        for (let offset = 0; offset < bytes.length; offset += 16384) {
-          while (!stopped && peers.get(seat) === peer && peer.channel.readyState === 'open' && peer.channel.bufferedAmount > 262144)
-            {
-              if (performance.now() > transferDeadline) throw Error('La transferencia de sincronización tardó demasiado.');
-              await new Promise(resolve => setTimeout(resolve, 10));
-            }
-          if (stopped || generation !== membership || peers.get(seat) !== peer || peer.channel.readyState !== 'open') return;
-          peer.channel.send(bytes.subarray(offset, offset + 16384));
+        peer.ack = -1; peer.checksums.clear();
+        if (!deliver(peer, { type: 'snapshot', epoch, k: delay, size: packed.payload.length, rawSize: bytes.length, stateSize: state.length, hash, compressed: packed.compressed, seat })) {
+          restart = true; return;
         }
-        send(peer, { type: 'restore', epoch });
+        for (let offset = 0; offset < packed.payload.length; offset += 16384) {
+          while (!stopped && peers.get(seat) === peer && peer.channel.readyState === 'open' && peer.channel.bufferedAmount > 262144) {
+            if (performance.now() > transferDeadline) throw Error('La transferencia de sincronización tardó demasiado.');
+            await new Promise(resolve => setTimeout(resolve, 10));
+          }
+          if (stopped || generation !== membership || peers.get(seat) !== peer || peer.channel.readyState !== 'open') { restart = true; return; }
+          try { peer.channel.send(packed.payload.subarray(offset, offset + 16384)); }
+          catch { restart = true; return; }
+        }
+        if (!deliver(peer, { type: 'restore', epoch, k: delay })) { restart = true; return; }
       }
       if (generation !== membership || stopped) return;
       status(peers.size ? 'Sincronizando la partida con tus amigos…' : 'Juego listo. Podés invitar a tus amigos.');
     } finally { syncing = false; }
     advance();
   }
+
+  function computeDelay() {
+    if (!peers.size) return 1;
+    const rtts = [...peers.values()].map(peer => peer.rtt).filter(Number.isFinite);
+    if (!rtts.length) return 2;
+    return clampDelay(Math.ceil(Math.max(...rtts) / RTT_STEP));
+  }
+
   async function receive(seat, peer, data) {
     if (stopped || peers.get(seat) !== peer) return;
     if (data instanceof ArrayBuffer) {
-      if (host || !incoming || incoming.offset + data.byteLength > incoming.bytes.length) throw Error('Estado de partida inválido.');
-      incoming.bytes.set(new Uint8Array(data), incoming.offset);
+      // Chunks for an abandoned resync are stale; ignore them instead of failing.
+      if (!incoming) return;
+      if (incoming.offset + data.byteLength > incoming.buffer.length) throw Error('Estado de partida inválido.');
+      incoming.buffer.set(new Uint8Array(data), incoming.offset);
       incoming.offset += data.byteLength;
       return;
     }
     const msg = JSON.parse(data);
+    if (!msg || typeof msg !== 'object') throw Error('Mensaje de partida inválido.');
     if (msg.type === 'failed') { fail('La partida se detuvo en el otro equipo.'); return; }
+    if (msg.type === 'ping') { if (Number.isFinite(msg.at)) deliver(peer, { type: 'pong', at: msg.at }); return; }
+    if (msg.type === 'pong') {
+      if (Number.isFinite(msg.at)) {
+        const rtt = Math.max(0, performance.now() - msg.at);
+        peer.rtt = Number.isFinite(peer.rtt) ? peer.rtt * 0.7 + rtt * 0.3 : rtt;
+      }
+      return;
+    }
     if (!host && msg.type === 'hello-request') {
-      if (booted) send(peer, { type: 'hello', version });
+      if (booted) deliver(peer, { type: 'hello', version });
       return;
     }
     if (host && msg.type === 'hello') {
@@ -142,80 +347,131 @@ export function createNetplay({ host, readMask, status, memory = gameMemory }) {
       if (!peer.hello) { peer.hello = true; restart = true; advance(); }
       return;
     }
-    if (['run', 'done', 'restore'].includes(msg.type) && Number.isSafeInteger(msg.epoch) && msg.epoch < epoch) return;
-    if (!booted) throw Error('El juego todavía no está preparado.');
+    if (host && msg.type === 'paused') { peer.paused = true; return; }
+    if (host && msg.type === 'resumed') {
+      peer.paused = false;
+      restart = true;
+      advance();
+      return;
+    }
+    if (!host && msg.type === 'paused') {
+      gate.stop();
+      status('El anfitrión puso la partida en pausa.');
+      return;
+    }
+    if (!host && msg.type === 'resumed') return;
+    // Anything older than the current epoch belongs to an abandoned round.
+    if (Number.isSafeInteger(msg.epoch) && msg.epoch < epoch) return;
+    if (!booted) return;
     if (!host && msg.type === 'snapshot') {
-      if (!Number.isSafeInteger(msg.epoch) || msg.epoch <= epoch || !Number.isSafeInteger(msg.size) || msg.size <= 0 || msg.size > 32 * 1024 * 1024 || !Number.isSafeInteger(msg.stateSize) || msg.stateSize <= 0 || msg.stateSize > msg.size) throw Error('Estado inicial inválido.');
+      if (!Number.isSafeInteger(msg.epoch) || msg.epoch <= epoch) return;
+      if (!validBatch(msg.size) || msg.size <= 0 || msg.size > MAX_STATE ||
+          !validBatch(msg.stateSize) || msg.stateSize <= 0 ||
+          !validBatch(msg.rawSize) || msg.rawSize < msg.stateSize || msg.rawSize > MAX_STATE ||
+          typeof msg.hash !== 'string' || typeof msg.compressed !== 'boolean') throw Error('Estado inicial inválido.');
       gate.stop(); guestReady = false;
       epoch = msg.epoch; batch = 0;
-      incoming = { bytes: new Uint8Array(msg.size), offset: 0, hash: msg.hash, stateSize: msg.stateSize, deadline: performance.now() + 45000 };
+      delay = clampDelay(Number.isInteger(msg.k) ? msg.k : 2);
+      resetInputs();
+      incoming = { epoch: msg.epoch, buffer: new Uint8Array(msg.size), offset: 0, hash: msg.hash, rawSize: msg.rawSize, stateSize: msg.stateSize, compressed: msg.compressed, deadline: performance.now() + TRANSFER_TIMEOUT };
       status('Recibiendo la partida del anfitrión…');
       return;
     }
-    if (!host && msg.type === 'restore' && msg.epoch === epoch && incoming) {
-      if (incoming.offset !== incoming.bytes.length || await digest(incoming.bytes) !== incoming.hash) throw Error('El estado de partida llegó incompleto.');
+    if (!host && msg.type === 'restore') {
+      if (msg.epoch !== epoch || !incoming) return;
+      if (incoming.offset !== incoming.buffer.length || await digest(incoming.buffer) !== incoming.hash) throw Error('El estado de partida llegó incompleto.');
       if (stopped || peers.get(seat) !== peer) return;
-      const save = incoming.bytes.subarray(incoming.stateSize);
+      const raw = await unpackState(incoming.buffer, incoming.compressed, incoming.rawSize);
+      const stateBytes = raw.subarray(0, incoming.stateSize);
+      const save = raw.subarray(incoming.stateSize);
       if (save.length) {
         manager.FS.writeFile(manager.getSaveFilePath(), save);
         manager.loadSaveFiles();
       }
-      manager.loadState(incoming.bytes.subarray(0, incoming.stateSize));
+      manager.loadState(stateBytes);
       incoming = undefined;
+      if (Number.isInteger(msg.k)) delay = clampDelay(msg.k);
       gate.reset();
+      batch = 0; nextRun = 0;
       guestReady = true;
-      send(peer, { type: 'done', epoch, batch, mask: readMask() });
       status('Partida sincronizada. Tu control corresponde al jugador asignado en la sala.');
       return;
     }
     // Membership changes abandon the in-flight batch; remaining peers may still acknowledge it.
     if (host && restart && msg.type === 'done' && msg.epoch === epoch) return;
-    if (host && msg.type === 'done' && msg.epoch === epoch && validMask(msg.mask) &&
-        (msg.batch === batch || gate.remaining && msg.batch === batch + 1)) {
-      peer.done = msg.batch; peer.mask = msg.mask; peer.checksum = msg.checksum;
+    if (host && msg.type === 'done' && msg.epoch === epoch) {
+      if (peer.paused) return;
+      if (!validBatch(msg.batch) || !Array.isArray(msg.changes) || msg.changes.length > MAX_CHANGES) { violation(peer, 'La secuencia de cuadros de la partida no coincide.'); return; }
+      if (msg.batch <= peer.ack) return;
+      if (msg.batch > sentThrough) { violation(peer, 'La secuencia de cuadros de la partida no coincide.'); return; }
+      for (const change of msg.changes) {
+        if (!change || !validBatch(change.batch) || !Number.isSafeInteger(change.frame) || change.frame < 0 || change.frame >= FRAMES || !validMask(change.mask)) { violation(peer, 'La secuencia de cuadros de la partida no coincide.'); return; }
+        if (change.batch !== msg.batch + delay) continue;
+        inputFrames[seat].set(change.batch * FRAMES + change.frame, change.mask);
+      }
+      peer.ack = msg.batch;
+      if (typeof msg.checksum === 'string') peer.checksums.set(msg.batch + 1, msg.checksum);
+      if (localChecksum) checkConsistency();
       advance();
       return;
     }
-    if (!host && guestReady && msg.type === 'run' && msg.epoch === epoch && msg.batch === batch &&
-        !gate.remaining && msg.masks?.length === 4 && msg.masks.every(validMask)) {
-      gate.run(msg.masks);
+    if (!host && msg.type === 'run' && msg.epoch === epoch) {
+      if (!guestReady) return;
+      if (!validBatch(msg.batch) || !Number.isInteger(msg.frames) || msg.frames < 1 || msg.frames > 8 ||
+          !Array.isArray(msg.inputs) || msg.inputs.length !== 4 ||
+          !msg.inputs.every(input => Array.isArray(input) && input.length === msg.frames && input.every(validMask))) { violation(peer, 'La secuencia de cuadros de la partida no coincide.'); return; }
+      if (msg.batch < nextRun) return;
+      if (msg.batch > nextRun) { violation(peer, 'La secuencia de cuadros de la partida no coincide.'); return; }
+      lastEntries = measureRun(msg.inputs);
+      if (lastEntries > peakEntries) peakEntries = lastEntries;
+      try { gate.run(msg.inputs, msg.frames, msg.batch); }
+      catch { violation(peer, 'La secuencia de cuadros de la partida no coincide.'); return; }
+      nextRun = msg.batch + 1;
       return;
     }
-    throw Error('La secuencia de cuadros de la partida no coincide.');
+    violation(peer, 'La secuencia de cuadros de la partida no coincide.');
   }
+
   const timer = setInterval(() => {
     if (stopped || !booted) return;
-    if (incoming && performance.now() > incoming.deadline) { incoming = undefined; fail('La recepción de la partida tardó demasiado.'); return; }
-    if (host && waitSince && performance.now() - waitSince > 30000) { fail('El otro equipo dejó de confirmar cuadros.'); return; }
+    const now = performance.now();
+    if (incoming && now > incoming.deadline) { incoming = undefined; fail('La recepción de la partida tardó demasiado.'); return; }
+    if (now - lastPing >= 2000) {
+      lastPing = now;
+      for (const peer of peers.values()) if (peer.channel.readyState === 'open') deliver(peer, { type: 'ping', at: now });
+    }
     if (host) {
       try {
         for (const peer of peers.values()) {
-          if (!peer.hello && peer.channel.readyState === 'open') send(peer, { type: 'hello-request' });
+          if (!peer.hello && !peer.paused && peer.channel.readyState === 'open') deliver(peer, { type: 'hello-request' });
         }
         advance();
       } catch (error) { fail(error.message); }
+      // A paused or reconnecting peer must not trip the stall watchdog.
+      if (allReady() && !localPaused && waitSince && performance.now() - waitSince > STALL_TIMEOUT) {
+        fail('El otro equipo dejó de confirmar cuadros.');
+      }
     }
   }, 250);
+
   return {
     gate,
     start(engine, fingerprint) {
       manager = engine.gameManager;
       version = fingerprint;
       gate.bind(manager);
-      gate.run([0, 0, 0, 0], 1);
+      gate.run([[0], [0], [0], [0]], 1);
     },
     attach(seat, channel) {
       if (stopped) return;
-      const peer = { channel, done: -1, hello: false, mask: 0, queue: Promise.resolve() };
+      const peer = { channel, ack: -1, hello: false, paused: false, violations: 0, checksums: new Map(), rtt: undefined, queue: Promise.resolve() };
       membership++;
       peers.set(seat, peer);
       if (host) restart = true;
       else {
         if (booted) gate.stop();
-        epoch = 0;
-        batch = 0;
-        incoming = undefined;
-        guestReady = false;
+        epoch = 0; batch = 0; incoming = undefined; guestReady = false;
+        resetInputs();
       }
       channel.binaryType = 'arraybuffer';
       channel.onmessage = ({ data }) => {
@@ -225,12 +481,38 @@ export function createNetplay({ host, readMask, status, memory = gameMemory }) {
         if (peers.get(seat) !== peer || stopped) return;
         if (booted) gate.stop();
         membership++;
+        peer.paused = false;
         if (host) restart = true;
+        else { guestReady = false; incoming = undefined; }
         status('Esperando que el otro jugador reconecte…');
       };
     },
     remove(seat) { membership++; peers.delete(seat); restart = true; if (host) advance(); },
+    setVisible(visible) {
+      if (stopped) return;
+      if (visible === !localPaused) return;
+      localPaused = !visible;
+      if (!visible) {
+        gate.stop();
+        broadcast({ type: 'paused' });
+      } else {
+        broadcast({ type: 'resumed' });
+        if (host) { restart = true; advance(); }
+      }
+    },
     dispose() { stopped = true; incoming = undefined; gate.stop(); clearInterval(timer); },
-    summary() { const fps = performance.now() - sampleAt > 2000 ? 0 : measuredFps; return 'Avance: ' + fps + ' cuadros/s · Cuadros compartidos: ' + gate.frame + ' · Ronda: ' + epoch + ' · Resincronizaciones por diferencia: ' + resyncs + (host ? ' · Espera del otro equipo: ' + (waitSince ? Math.round(performance.now() - waitSince) : lastWait) + ' ms' : '') + (stopped ? ' · Detenida' : ''); },
+    summary() {
+      const fps = performance.now() - sampleAt > 2000 ? 0 : measuredFps;
+      const peer = peers.get(0);
+      const rtt = host
+        ? (() => { const list = [...peers.values()].map(item => item.rtt).filter(Number.isFinite); return list.length ? Math.round(Math.max(...list)) : 0; })()
+        : (Number.isFinite(peer?.rtt) ? Math.round(peer.rtt) : 0);
+      const paused = localPaused || anyPaused();
+      return 'Avance: ' + fps + ' cuadros/s · Cuadros compartidos: ' + gate.frame + ' · Ronda: ' + epoch +
+        ' · k: ' + delay + ' · RTT: ' + rtt + ' ms · Entradas por lote: ' + lastEntries + ' (máx. ' + peakEntries + ')' +
+        ' · Resincronizaciones por diferencia: ' + resyncs +
+        (host ? ' · Espera del otro equipo: ' + (waitSince ? Math.round(performance.now() - waitSince) : lastWait) + ' ms' : '') +
+        (paused ? ' · En pausa' : '') + (stopped ? ' · Detenida' : '');
+    },
   };
 }

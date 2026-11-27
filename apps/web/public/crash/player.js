@@ -33,7 +33,7 @@ quality.onchange = () => {
   if (player?.seat === 0) for (const entry of peers.values()) void setVideoProfile(entry, quality.value, window.EJS_emulator?.canvas);
   else sendProfile();
 };
-let player, stream, captureDispose, tabCapture, pollTimer, stopped = false, ack = 0, mask = 0, sequence = 0, started = false, sharing = false;
+let player, stream, captureDispose, tabCapture, pollTimer, stopped = false, ack = 0, mask = 0, sequence = 0, started = false, sharing = false, wakeLock;
 const api = async (action, data = {}) => {
   const response = await fetch(`${base}/engine/${action}`, { method: 'POST', credentials: 'same-origin', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ ...data, clientId }), signal: AbortSignal.timeout(10000) });
   const result = await response.json();
@@ -48,6 +48,7 @@ function drop(seat) {
 }
 function stop() {
   stopped = true; netplay?.dispose(); clearTimeout(pollTimer);
+  wakeLock?.release?.().catch(() => {}); wakeLock = undefined;
   for (const seat of [...peers.keys()]) drop(seat);
   captureDispose?.(); tabCapture?.getTracks().forEach(track => track.stop()); stream?.getTracks().forEach(track => track.stop());
   stream = null; sharing = false;
@@ -71,7 +72,7 @@ async function peer(seat, offer = false) {
   };
   if (player.seat === 0) {
     if (netplay) {
-      entry.channel = pc.createDataChannel('nsm-psx-controls-v2');
+      entry.channel = pc.createDataChannel('nsm-psx-controls-v3');
       netplay.attach(seat, entry.channel);
     } else {
     entry.input = new InputState((index, value) => window.EJS_emulator?.gameManager?.simulateInput(seat, index, value));
@@ -100,7 +101,7 @@ async function peer(seat, offer = false) {
     pc.ondatachannel = event => {
       entry.channel = event.channel;
       if (netplay) {
-        if (event.channel.label !== 'nsm-psx-controls-v2') {
+        if (event.channel.label !== 'nsm-psx-controls-v3') {
           message('La sala usa otra versión de NSM. Recargá ambos dispositivos.');
           event.channel.close();
           return;
@@ -204,7 +205,7 @@ $('#start').onclick = async () => {
     const owner = player.players.find(member => member.seat === player.seat).user.id;
     files = await localFiles(owner, data);
     player.hasSbi = !!files['game.sbi'];
-    installedVersion = 'nsm-frame-v2-4.2.3-legacy:' + player.game.adapter + ':' + data.assets.map(asset => asset.name + ':' + asset.sha256).join('|');
+    installedVersion = 'nsm-frame-v3-4.2.3-legacy:' + player.game.adapter + ':' + data.assets.map(asset => asset.name + ':' + asset.sha256).join('|');
   } catch (error) {
     started = false; $('#start').disabled = false;
     bootMessage(error.message + ' Cerrá esta sala y abrí el catálogo para descargar o reanudar.');
@@ -244,6 +245,7 @@ $('#start').onclick = async () => {
       $('#save-export').hidden = player.seat !== 0;
       $('#start').hidden = true;
       $('#reconnect').hidden = player.seat === 0;
+      void keepAwake();
       if (player.seat === 0) {
         awaitNetplay();
       }
@@ -362,6 +364,14 @@ function offerReconnect() {
     $('#reconnect').hidden = false;
   }
 }
+async function keepAwake() {
+  if (stopped || !netplay) return;
+  try { wakeLock = await navigator.wakeLock?.request?.('screen') ?? wakeLock; } catch { /* Unsupported: continue without it. */ }
+}
+document.addEventListener('visibilitychange', () => {
+  if (netplay && !stopped) netplay.setVisible(!document.hidden);
+  if (!document.hidden) void keepAwake();
+});
 window.addEventListener('online', offerReconnect);
 document.addEventListener('visibilitychange', offerReconnect);
 window.addEventListener('pageshow', event => { if (event.persisted) offerReconnect(); });
@@ -375,6 +385,7 @@ try {
   $('#seat').textContent = `Jugador ${player.seat + 1}`;
   if (['emulatorjs-psx', 'emulatorjs-neogeo'].includes(player.game.adapter)) {
     netplay = createNetplay({ host: player.seat === 0, readMask: () => mask, status: bootMessage, ...(player.game.adapter === 'emulatorjs-neogeo' ? { memory: arcadeMemory } : {}) });
+    netplay.setVisible(!document.hidden);
     quality.closest('fieldset').hidden = true;
     $('#start').hidden = false;
   }
