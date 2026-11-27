@@ -28,10 +28,32 @@ async function packState(bytes) {
 }
 
 async function unpackState(bytes, compressed, rawSize) {
-  if (!compressed) return bytes;
+  if (!(bytes instanceof Uint8Array) || !Number.isSafeInteger(rawSize) || rawSize <= 0 || rawSize > MAX_STATE || bytes.length > MAX_STATE) throw Error('El estado de partida llegó incompleto.');
+  if (!compressed) {
+    if (bytes.length !== rawSize) throw Error('El estado de partida llegó incompleto.');
+    return bytes;
+  }
   const stream = new Blob([bytes]).stream().pipeThrough(new DecompressionStream('deflate-raw'));
-  const raw = new Uint8Array(await new Response(stream).arrayBuffer());
-  if (raw.length !== rawSize) throw Error('El estado de partida llegó incompleto.');
+  const reader = stream.getReader();
+  const raw = new Uint8Array(rawSize);
+  let offset = 0;
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (!value) continue;
+      // Bound the expansion: never materialize more than the declared snapshot size.
+      if (offset + value.length > rawSize) {
+        try { await reader.cancel(); } catch { /* Already errored. */ }
+        throw Error('El estado comprimido supera el tamaño declarado.');
+      }
+      raw.set(value, offset);
+      offset += value.length;
+    }
+  } finally {
+    try { reader.releaseLock(); } catch { /* Stream already released. */ }
+  }
+  if (offset !== rawSize) throw Error('El estado de partida llegó incompleto.');
   return raw;
 }
 
@@ -368,7 +390,8 @@ export function createNetplay({ host, readMask, status, memory = gameMemory }) {
       if (!validBatch(msg.size) || msg.size <= 0 || msg.size > MAX_STATE ||
           !validBatch(msg.stateSize) || msg.stateSize <= 0 ||
           !validBatch(msg.rawSize) || msg.rawSize < msg.stateSize || msg.rawSize > MAX_STATE ||
-          typeof msg.hash !== 'string' || typeof msg.compressed !== 'boolean') throw Error('Estado inicial inválido.');
+          typeof msg.hash !== 'string' || typeof msg.compressed !== 'boolean' ||
+          (!msg.compressed && msg.size !== msg.rawSize)) throw Error('Estado inicial inválido.');
       gate.stop(); guestReady = false;
       epoch = msg.epoch; batch = 0;
       delay = clampDelay(Number.isInteger(msg.k) ? msg.k : 2);
@@ -410,6 +433,7 @@ export function createNetplay({ host, readMask, status, memory = gameMemory }) {
         inputFrames[seat].set(change.batch * FRAMES + change.frame, change.mask);
       }
       peer.ack = msg.batch;
+      peer.violations = 0;
       if (typeof msg.checksum === 'string') peer.checksums.set(msg.batch + 1, msg.checksum);
       if (localChecksum) checkConsistency();
       advance();
@@ -427,6 +451,7 @@ export function createNetplay({ host, readMask, status, memory = gameMemory }) {
       try { gate.run(msg.inputs, msg.frames, msg.batch); }
       catch { violation(peer, 'La secuencia de cuadros de la partida no coincide.'); return; }
       nextRun = msg.batch + 1;
+      peer.violations = 0;
       return;
     }
     violation(peer, 'La secuencia de cuadros de la partida no coincide.');

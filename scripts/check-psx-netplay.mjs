@@ -97,6 +97,11 @@ try{
    const errors=await page.evaluate(()=>messages.filter(m=>m.includes('Volvé')||m.includes('Ajustando')));
    if(errors.length)throw Error(JSON.stringify(errors));
  }
+ async function elapsedStats(label,page) {
+  const stats=await page.evaluate(()=>({peak:gate.elapsedPeak,idle:gate.elapsedIdle,frames:gate.frame}));
+  console.log('elapsed '+label+': peak '+stats.peak+', idle '+stats.idle+', frames '+stats.frames);
+  if(stats.peak>1)throw Error('elapsed>1 on '+label+': '+stats.peak);
+ }
  const host=await open(true),guest=await open();
  await connect(host,guest,1);
  await waitFrames(guest,1440);
@@ -116,6 +121,7 @@ try{
    if(messages.some(m=>m.includes('Volvé')||m.includes('Ajustando')))throw Error(JSON.stringify(messages));
  }
  console.log('PASS: four real PS1 cores and late joins');
+ for(const [label,page] of [['host',host],['guest',guest],['third',third],['fourth',fourth]])await elapsedStats(label,page);
  await guest.evaluate(()=>pc.close());
  await host.waitForFunction(()=>messages.some(m=>m.includes('reconecte')));
  const held=await host.evaluate(()=>manager.getFrameNum());
@@ -129,6 +135,7 @@ try{
  const frame=await host.evaluate(()=>gate.frame);
  await waitFrames(host,frame+500);
  console.log('PASS: departing player releases the remaining players');
+ for(const [label,page] of [['host',host],['guest',guest]])await elapsedStats(label,page);
  for(const page of pages)await page.evaluate(()=>session.dispose());
 }finally{await browser.close();server.close()}
 

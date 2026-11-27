@@ -30,6 +30,8 @@ export class FrameGate {
     this.remaining = 0;
     this.frame = 0;
     this.current = 0;
+    this.elapsedPeak = 0;
+    this.elapsedIdle = 0;
   }
   bind(manager) {
     this.manager = manager;
@@ -53,9 +55,15 @@ export class FrameGate {
   after() {
     if (!this.manager || !this.active || !this.remaining) return;
     const elapsed = this.manager.getFrameNum() - this.beforeFrame;
-    if (!Number.isSafeInteger(elapsed) || elapsed < 0 || elapsed > this.remaining) {
-      this.active = null; this.remaining = 0;
-      this.onError('El emulador avanzó fuera del cuadro acordado.');
+    // No frame was emulated: leave current/mask untouched so the next tick re-applies
+    // the same frame deterministically.
+    if (elapsed === 0) { this.elapsedIdle += 1; return; }
+    if (elapsed > this.elapsedPeak) this.elapsedPeak = elapsed;
+    // Batches assume exactly one emulated frame per main-loop tick. A larger jump
+    // would skip per-frame masks and silently desync peers, so stop before that.
+    if (elapsed !== 1) {
+      this.active = null; this.remaining = 0; this.queue.length = 0;
+      this.onError('El emulador avanzó más de un cuadro por ciclo.');
       return;
     }
     this.remaining -= elapsed;
