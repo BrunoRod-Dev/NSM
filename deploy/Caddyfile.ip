@@ -9,5 +9,12 @@
         }
     }
     encode zstd gzip
-    reverse_proxy app:4301
+    handle /emulatorjs-data/* {
+        uri strip_prefix /emulatorjs-data
+        root * /srv/nsm-games/emulatorjs-data
+        file_server
+    }
+    handle {
+        reverse_proxy app:4301
+    }
 }

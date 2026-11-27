@@ -27,8 +27,9 @@ a Uint8Array antes de escribirlo en el sistema de archivos del núcleo.
 Cada definición permanece enabled=false. Antes de habilitarla se requiere
 auditar entradas, tamaños y CRC contra el DAT del núcleo exacto y ejecutar
 una sesión aislada con dos entradas independientes, ficha y start por jugador.
-Después registrar <set>.audit.json con core=emulatorjs-4.2.3-fbneo,
-twoPlayerVerified=true y sha256 con claves <set>.zip y neogeo.zip.
+Después registrar <set>.audit.json con las claves que valida el catálogo:
+audit.core=emulatorjs-4.2.3-fbneo, audit.romsetVerified=true y audit.sha256
+con claves <set>.zip y neogeo.zip.
 Los hashes deben corresponder exactamente a los archivos ejecutados.
 Este informe nunca se genera automáticamente por mera existencia de un ZIP.
 

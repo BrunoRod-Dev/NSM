@@ -9,6 +9,7 @@ services:
       - "443:443"
     volumes:
       - ${CADDY_CONFIG:-./deploy/Caddyfile}:/etc/caddy/Caddyfile:ro
+      - ${NSM_GAMES_DIR:?Set NSM_GAMES_DIR}/emulatorjs-data:/srv/nsm-games/emulatorjs-data:ro
       - caddy-data:/data
       - caddy-config:/config
     depends_on:
@@ -44,6 +45,30 @@ services:
       timeout: 5s
       start_period: 30s
       retries: 3
+  coturn:
+    # TURN relay for WebRTC data channels. The VPS has no NAT, so coturn runs
+    # with host networking: it binds the public IP directly (listening-ip ==
+    # external-ip) and serves 3478/tcp + 3478/udp plus the UDP relay range
+    # 49160-49200 declared below. Docker port mapping is not used because it
+    # performs badly with relay port ranges (see the official coturn image docs).
+    image: coturn/coturn:4.19.2-r0
+    network_mode: host
+    restart: unless-stopped
+    command:
+      - -n
+      - --log-file=stdout
+      - --listening-ip=45.155.125.130
+      - --external-ip=45.155.125.130
+      - --listening-port=3478
+      - --min-port=49160
+      - --max-port=49200
+      - --use-auth-secret
+      - --static-auth-secret=${TURN_SHARED_SECRET:?Set TURN_SHARED_SECRET}
+      - --realm=${NSM_DOMAIN:?Set NSM_DOMAIN}
+      - --fingerprint
+      - --no-tls
+      - --no-dtls
+      - --no-cli
   postgres:
     image: postgres:17.7-alpine
     restart: unless-stopped
