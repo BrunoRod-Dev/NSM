@@ -264,13 +264,14 @@ export function createNetplay({ host, readMask, status, memory = gameMemory }) {
   }
 
   function checkConsistency() {
-    if (!host || !localCheckpoints.size) return;
+    // A resync is already pending: keep the flap guard provisional until it completes.
+    if (!host || restart || !localCheckpoints.size) return;
     // Compare each own boundary against whatever the peers already reported,
     // regardless of whether their `done` arrived before or after our digest.
     for (const peer of peers.values()) {
       for (const [checkpoint, local] of localCheckpoints) {
         const remote = peer.checksums.get(checkpoint);
-        if (remote && remote !== local) { mismatch(); return; }
+        if (remote && remote !== local) { mismatch(checkpoint, peer); return; }
       }
     }
     const floor = batch - 240;
@@ -280,7 +281,13 @@ export function createNetplay({ host, readMask, status, memory = gameMemory }) {
     }
   }
 
-  function mismatch() {
+  function mismatch(checkpoint, peer) {
+    // Consume the divergent pair so a re-check of the same boundary is not counted
+    // as a second flap; only a genuine divergence after the resync should be.
+    if (checkpoint !== undefined) {
+      localCheckpoints.delete(checkpoint);
+      peer?.checksums.delete(checkpoint);
+    }
     const now = performance.now();
     if (lastResyncAt && now - lastResyncAt < RESYNC_FLAP_WINDOW) {
       fail('El núcleo no mantiene la sincronización. Se detuvo para evitar restauraciones continuas.');

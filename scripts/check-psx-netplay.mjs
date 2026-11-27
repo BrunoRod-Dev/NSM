@@ -115,6 +115,51 @@ async function netplayPipelineCheck() {
    hostNet.dispose(); guestNet.dispose();
   }
  }
+ // Regression: the divergent done must be delivered while the host is parked in
+ // the middle of batch 120, so its re-check on completion must not fire a second
+ // mismatch within the flap window.
+ async function runMidBatchDivergence() {
+  const hostManager = makeManager(), guestManager = makeManager();
+  const messages = [];
+  const hostNet = createNetplay({ host: true, readMask: () => 0, status: state => messages.push('H:' + state), memory: () => bigZero });
+  const guestNet = createNetplay({ host: false, readMask: () => 0, status: state => messages.push('G:' + state), memory: () => bigOne });
+  try {
+   hostNet.start({ gameManager: hostManager }, 'pipeline-v1');
+   guestNet.start({ gameManager: guestManager }, 'pipeline-v1');
+   step(hostNet, hostManager); step(guestNet, guestManager);
+   const link = makePair(70, 2200);
+   hostNet.attach(1, link.host);
+   guestNet.attach(0, link.guest);
+   const deadline = Date.now() + 25000;
+   let hostHeld = false, guestReleased = false, midBatch = false, sawMismatch = false, sawFatal = false;
+   while (Date.now() < deadline) {
+    // Keep the guest's boundary batch open until the host is parked mid-batch.
+    const guestHold = guestNet.gate.active?.batch === 119 && guestNet.gate.current === 3 && !hostHeld;
+    if (hostNet.gate.active?.batch === 120 && hostNet.gate.current >= 3) hostHeld = true;
+    if (!hostHeld) step(hostNet, hostManager);
+    if (!guestHold) step(guestNet, guestManager);
+    if (hostHeld && !guestReleased) {
+     guestReleased = true;
+     // Complete the boundary batch now: its divergent done lands while the host waits.
+     step(guestNet, guestManager);
+    }
+    await new Promise(resolve => setTimeout(resolve, 0));
+    if (messages.some(message => message.includes('Ajustando'))) {
+     midBatch = hostNet.gate.remaining > 0 && hostNet.gate.active?.batch === 120;
+     sawMismatch = true;
+     // Finish batch 120: the buggy re-check fires a second mismatch here.
+     step(hostNet, hostManager);
+     for (let i = 0; i < 40; i++) await new Promise(resolve => setTimeout(resolve, 5));
+     break;
+    }
+    if (messages.some(message => message.includes('Volvé'))) { sawFatal = true; break; }
+   }
+   if (!sawFatal) sawFatal = messages.some(message => message.includes('Volvé'));
+   return { summary: hostNet.summary(), messages, midBatch, sawMismatch, sawFatal };
+  } finally {
+   hostNet.dispose(); guestNet.dispose();
+  }
+ }
  const tapRun = await run(false, true);
  if (tapRun.sawFatal) throw Error('pipeline tap check failed: ' + JSON.stringify(tapRun.messages.filter(message => message.includes('Volvé'))));
  if (!/k: 3/.test(tapRun.summary)) throw Error('pipeline tap check did not reach k=3: ' + tapRun.summary);
@@ -132,6 +177,12 @@ async function netplayPipelineCheck() {
  if (!mismatchRun.sawMismatch) throw Error('pipeline checksum check never flagged divergence: ' + mismatchRun.summary);
  if (!/Resincronizaciones por diferencia: 1/.test(mismatchRun.summary)) throw Error('pipeline checksum check did not resync exactly once: ' + mismatchRun.summary);
  console.log('PASS: pipelined k=3 checksum divergence triggers resync');
+ const midRun = await runMidBatchDivergence();
+ if (!midRun.midBatch) throw Error('mid-batch divergence check did not deliver the done mid-batch: ' + midRun.summary);
+ if (midRun.sawFatal) throw Error('mid-batch divergence went fatal: ' + JSON.stringify(midRun.messages.filter(message => message.includes('Volvé'))));
+ if (!midRun.sawMismatch) throw Error('mid-batch divergence never flagged the mismatch: ' + midRun.summary);
+ if (!/Resincronizaciones por diferencia: 1/.test(midRun.summary)) throw Error('mid-batch divergence did not resync exactly once: ' + midRun.summary);
+ console.log('PASS: a single mid-batch divergence resyncs once without tripping the flap guard');
 }
 const server=http.createServer(async(req,res)=>{
  try {if(req.url.split('?')[0]!=='/'&&!permitted.has(req.url.split('?')[0]))throw Error();let p=path.resolve(root,'.'+req.url.split('?')[0]);if(p!==root&&!p.startsWith(root+path.sep))throw Error();
