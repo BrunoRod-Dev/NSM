@@ -1,4 +1,4 @@
-import { chromium } from '@playwright/test';
+import { chromium, type Page } from '@playwright/test';
 import { randomUUID } from 'node:crypto';
 import { mkdir, writeFile, readFile } from 'node:fs/promises';
 import { createApp } from '../apps/server/src/app.js';
@@ -13,6 +13,37 @@ const server = await createApp(config);
 let browser: Awaited<ReturnType<typeof chromium.launch>> | undefined;
 const errors: string[] = [];
 let progress: ReturnType<typeof setInterval> | undefined;
+
+// Mirror library.js: the game runs from the browser cache, so seed it before
+// entering the room instead of walking the catalog download UI.
+async function seedGameCache(page: Page, owner: string, gameId: string) {
+  // tsx/esbuild wraps named callbacks with __name; define it in the page first.
+  await page.evaluate(() => { (globalThis as unknown as { __name?: unknown }).__name ??= (fn: unknown) => fn; });
+  await page.evaluate(async ({ owner, gameId }) => {
+    const blockSize = 8 * 1024 * 1024;
+    const hex = (bytes: ArrayBuffer) => [...new Uint8Array(bytes)].map(n => n.toString(16).padStart(2, '0')).join('');
+    const digest = async (bytes: ArrayBuffer) => hex(await crypto.subtle.digest('SHA-256', bytes));
+    const response = await fetch('/api/games/library/' + encodeURIComponent(gameId), { cache: 'no-store', credentials: 'same-origin' });
+    if (!response.ok) throw new Error('No se pudo consultar el juego para la prueba: ' + response.status);
+    const data = await response.json() as { assets: Array<{ name: string; scope?: string; size: number; sha256: string; chunks: string[]; url: string }> };
+    const cache = await caches.open('nsm-library-v1');
+    for (const asset of data.assets) {
+      for (let index = 0; index < asset.chunks.length; index++) {
+        const start = index * blockSize;
+        const length = Math.min(blockSize, asset.size - start);
+        const chunk = await fetch(asset.url, {
+          credentials: 'same-origin', cache: 'no-store',
+          headers: { Range: 'bytes=' + start + '-' + (start + length - 1) },
+        });
+        if (!(chunk.status === 206 || start === 0 && length === asset.size && chunk.status === 200)) throw new Error('No se pudo descargar ' + asset.name + ': ' + chunk.status);
+        const blob = await chunk.blob();
+        if (blob.size !== length || await digest(await blob.arrayBuffer()) !== asset.chunks[index]) throw new Error('El bloque no pasó la verificación: ' + asset.name + ' #' + index);
+        const url = new URL('/.nsm-library/' + [owner, asset.scope ?? gameId, asset.sha256, index].map(encodeURIComponent).join('/'), location.origin).href;
+        await cache.put(url, new Response(blob, { headers: { 'Content-Length': String(length) } }));
+      }
+    }
+  }, { owner, gameId });
+}
 try {
   if (!await server.games.files()) throw new Error('Configurá CRASH_PROJECT_DIR con los archivos locales del juego.');
   await server.db.migrate(); await server.app.listen({ host: '127.0.0.1', port: 4302 });
@@ -28,10 +59,6 @@ try {
   const bContext = await browser.newContext({ viewport: { width: 1280, height: 850 } });
   await aContext.addCookies([{ name: 'nsm.sid', value: host.sessionToken, url: origin, httpOnly: true, sameSite: 'Strict' }]);
   await bContext.addCookies([{ name: 'nsm.sid', value: guest.sessionToken, url: origin, httpOnly: true, sameSite: 'Strict' }]);
-  await aContext.addInitScript(() => {
-    let callback: (() => void) | undefined;
-    Object.defineProperty(window, 'EJS_ready', { configurable: true, set(value) { callback = value; }, get() { return () => { (window as any).EJS_emulator.debug = true; callback?.(); }; } });
-  });
   const a = await aContext.newPage(), b = await bContext.newPage();
   for (const page of [a, b]) {
     page.on('pageerror', error => errors.push(error.message));
@@ -39,6 +66,7 @@ try {
   }
   for (const page of [a, b]) {
     await page.goto(origin);
+    if (page === a) await seedGameCache(page, host.user.id, room.gameId);
     await page.locator('.desktop-icons').getByRole('button', { name: 'Juegos', exact: true }).click();
     await page.getByRole('button', { name: 'Volver a la sala de Anfitrión prueba real', exact: true }).click();
   }
@@ -47,6 +75,9 @@ try {
   console.log('Emulador real: iniciando desde la ruta protegida de NSM.');
   progress = setInterval(() => { void hostFrame.locator('#status').textContent().then(text => console.log('Estado del arranque: ' + text)).catch(() => {}); }, 20000);
   await hostFrame.getByRole('button', { name: 'Jugar', exact: true }).click();
+  // Known limitation: this headless sandbox may fail ICE between two separate
+  // browser contexts, so the video share can stall. Full two-device verification
+  // lives in docs/prueba-con-amigos.md.
   const video = guestFrame.locator('#remote-video');
   await video.waitFor({ state: 'visible', timeout: 150000 });
   await b.frames().find(frame => frame.url().includes('/view'))!.waitForFunction(() => { const el = document.querySelector<HTMLVideoElement>('#remote-video'); return !!el && el.readyState >= 2 && el.getVideoPlaybackQuality().totalVideoFrames > 4; }, undefined, { timeout: 150000 });
